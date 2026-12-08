@@ -38,24 +38,9 @@ SYSTEM_PROMPT = (
 )
 
 
-def _read_secret(key: str) -> str:
-    """Safely read a secret from st.secrets when running inside Streamlit."""
-    try:
-        import streamlit as st
-
-        if key in st.secrets:
-            return str(st.secrets[key]).strip()
-    except Exception:
-        pass
-    return ""
-
-
 def get_api_key(key_name: str) -> str:
-    """Resolve an API key from environment variables or Streamlit secrets."""
-    val = os.getenv(key_name, "").strip()
-    if val:
-        return val
-    return _read_secret(key_name)
+    """Resolve an API key from environment variables (populated via .env or app.py)."""
+    return os.getenv(key_name, "").strip()
 
 
 def check_and_record_rate_limit(

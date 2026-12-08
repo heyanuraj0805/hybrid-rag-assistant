@@ -49,27 +49,10 @@ class RetrievedChunk:
     bm25_score: float | None = None
 
 
-def _read_secret(key: str) -> str:
-    """Safely read a secret from st.secrets when running inside Streamlit."""
-    try:
-        import streamlit as st
-
-        if key in st.secrets:
-            return str(st.secrets[key]).strip()
-    except Exception:
-        pass
-    return ""
-
-
 def get_config_value(key: str, default: str = "") -> str:
-    """Resolve a configuration value from env vars or Streamlit secrets."""
+    """Resolve a configuration value from environment variables."""
     val = os.getenv(key, "").strip()
-    if val:
-        return val
-    secret_val = _read_secret(key)
-    if secret_val:
-        return secret_val
-    return default
+    return val if val else default
 
 
 def tokenize(text: str) -> list[str]:
@@ -217,15 +200,15 @@ class QdrantHybridRetriever:
                 pass
         return default_delay
 
-    def _embed_batch(
+    def _embed_batch_with_notes(
         self,
         texts: list[str],
         task_type: str,
-        on_status: Optional[Callable[[str], None]] = None,
-    ) -> list[list[float]]:
-        """Embed up to 100 chunks in one request; retry only on actual 429 errors starting at 10s."""
+    ) -> tuple[list[list[float]], list[str]]:
+        """Pure Python/API batch embedder safe for worker threads (no UI or callback side-effects)."""
         max_attempts = len(EMBED_BACKOFF_SCHEDULE) + 1
         last_exc: Exception | None = None
+        notes: list[str] = []
 
         for attempt in range(max_attempts):
             model_name = self.embedding_model
@@ -238,7 +221,7 @@ class QdrantHybridRetriever:
                         output_dimensionality=VECTOR_SIZE,
                     ),
                 )
-                return [list(emb.values) for emb in response.embeddings]
+                return [list(emb.values) for emb in response.embeddings], notes
             except Exception as exc:
                 last_exc = exc
                 err_str = str(exc).lower()
@@ -257,10 +240,9 @@ class QdrantHybridRetriever:
                 )
                 if is_rate_limit and attempt < len(EMBED_BACKOFF_SCHEDULE):
                     delay = self._extract_retry_delay(exc, EMBED_BACKOFF_SCHEDULE[attempt])
-                    if on_status is not None:
-                        on_status(
-                            f"Rate limited by Gemini Free Tier — retrying in {delay:.0f}s..."
-                        )
+                    notes.append(
+                        f"Rate limited by Gemini Free Tier — retrying in {delay:.0f}s..."
+                    )
                     time.sleep(delay)
                     continue
 
@@ -268,7 +250,29 @@ class QdrantHybridRetriever:
 
         if last_exc is not None:
             raise last_exc
-        return []
+        return [], notes
+
+    def _embed_batch(
+        self,
+        texts: list[str],
+        task_type: str,
+        on_status: Optional[Callable[[str], None]] = None,
+    ) -> list[list[float]]:
+        """Single-batch embed wrapper that emits collected status notes after completion."""
+        vectors, notes = self._embed_batch_with_notes(texts, task_type=task_type)
+        if on_status is not None:
+            for note in notes:
+                on_status(note)
+        return vectors
+
+    def _embed_batch_worker(
+        self,
+        batch_index: int,
+        texts: list[str],
+    ) -> tuple[int, list[list[float]], list[str]]:
+        """Worker entrypoint: executes pure API calls only and returns (batch_index, vectors, notes)."""
+        vectors, notes = self._embed_batch_with_notes(texts, task_type="RETRIEVAL_DOCUMENT")
+        return batch_index, vectors, notes
 
     def _embed_documents_batched(
         self,
@@ -276,7 +280,7 @@ class QdrantHybridRetriever:
         on_progress: Optional[Callable[[int, int], None]] = None,
         on_status: Optional[Callable[[str], None]] = None,
     ) -> list[list[float]]:
-        """Embed batches of 100 chunks in parallel (up to 3 workers) with zero artificial delay."""
+        """Embed batches of 100 in parallel; execute UI callbacks strictly on the main thread."""
         batches = [
             texts[i : i + EMBED_BATCH_SIZE]
             for i in range(0, len(texts), EMBED_BATCH_SIZE)
@@ -286,7 +290,10 @@ class QdrantHybridRetriever:
             return []
 
         if total_batches == 1:
-            vecs = self._embed_batch(batches[0], task_type="RETRIEVAL_DOCUMENT", on_status=on_status)
+            vecs, notes = self._embed_batch_with_notes(batches[0], task_type="RETRIEVAL_DOCUMENT")
+            if on_status is not None:
+                for note in notes:
+                    on_status(note)
             if on_progress is not None:
                 on_progress(1, 1)
             return vecs
@@ -296,25 +303,25 @@ class QdrantHybridRetriever:
         completed = 0
 
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            future_to_idx = {
-                executor.submit(
-                    self._embed_batch,
-                    batch,
-                    "RETRIEVAL_DOCUMENT",
-                    on_status,
-                ): idx
+            futures = {
+                executor.submit(self._embed_batch_worker, idx, batch): idx
                 for idx, batch in enumerate(batches)
             }
-            for future in as_completed(future_to_idx):
-                idx = future_to_idx[future]
+            for future in as_completed(futures):
+                submitted_idx = futures[future]
                 try:
-                    ordered_results[idx] = future.result()
+                    batch_idx, batch_vecs, notes = future.result()
                 except Exception as exc:
                     raise RuntimeError(
-                        f"Embedding batch {idx + 1}/{total_batches} failed "
+                        f"Embedding batch {submitted_idx + 1}/{total_batches} failed "
                         f"({type(exc).__name__}): {repr(exc)}"
                     ) from exc
+
+                ordered_results[batch_idx] = batch_vecs
                 completed += 1
+                # Call UI callbacks strictly on the main thread, never inside worker threads.
+                if on_status is not None and notes:
+                    on_status(notes[-1])
                 if on_progress is not None:
                     on_progress(completed, total_batches)
 

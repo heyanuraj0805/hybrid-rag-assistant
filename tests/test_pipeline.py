@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
+import threading
 import time
 from types import SimpleNamespace
 import pytest
@@ -326,3 +328,65 @@ def test_qdrant_timeout_60_and_parallel_worker_error_context(monkeypatch):
     texts = [f"chunk {i}" for i in range(150)]
     with pytest.raises(RuntimeError, match=r"Embedding batch \d+/2 failed \(TimeoutError\): TimeoutError\(\)"):
         remote_retriever._embed_documents_batched(texts)
+
+
+def test_callbacks_run_strictly_on_main_thread_and_no_streamlit_in_backend(monkeypatch):
+    root = Path(__file__).resolve().parent.parent
+    for module_name in ("ingestion.py", "retriever.py", "llm.py"):
+        source = (root / module_name).read_text(encoding="utf-8")
+        assert "import streamlit" not in source
+        assert "from streamlit" not in source
+
+    monkeypatch.setattr("retriever.time.sleep", lambda _: None)
+
+    class FlakyParallelClient:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.failed_once = False
+            self.models = self
+
+        def embed_content(self, model, contents, config):
+            with self.lock:
+                if not self.failed_once:
+                    self.failed_once = True
+                    raise RuntimeError("429 RESOURCE_EXHAUSTED: retry in 10s")
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=_keyword_vector(t)) for t in contents]
+            )
+
+    qdrant = QdrantClient(":memory:")
+    retriever = QdrantHybridRetriever(
+        qdrant_url=":memory:",
+        qdrant_api_key="",
+        gemini_api_key="test-key",
+        reranker=None,
+        qdrant_client=qdrant,
+        genai_client=FlakyParallelClient(),
+    )
+
+    main_tid = threading.main_thread().ident
+    progress_threads = []
+    status_threads = []
+
+    def _on_progress(done, total):
+        progress_threads.append(threading.current_thread().ident)
+
+    def _on_status(msg):
+        status_threads.append((threading.current_thread().ident, msg))
+
+    chunks = [
+        DocumentChunk(f"doc.pdf::p1::c{i}", f"Alpha item {i}", "doc.pdf", 1, i)
+        for i in range(250)
+    ]
+    retriever.index_chunks(
+        chunks,
+        workspace_id="ws-thread-test",
+        on_embed_progress=_on_progress,
+        on_embed_status=_on_status,
+    )
+
+    assert len(progress_threads) == 3
+    assert all(tid == main_tid for tid in progress_threads)
+    assert len(status_threads) == 1
+    assert status_threads[0][0] == main_tid
+    assert "Rate limited by Gemini Free Tier" in status_threads[0][1]
