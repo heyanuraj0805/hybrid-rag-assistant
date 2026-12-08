@@ -132,7 +132,7 @@ class QdrantHybridRetriever:
             self.qdrant = QdrantClient(
                 url=qdrant_url.strip(),
                 api_key=(qdrant_api_key or "").strip() or None,
-                timeout=30,
+                timeout=60,
             )
 
         self.genai_client = genai_client or genai.Client(api_key=gemini_api_key.strip())
@@ -307,7 +307,13 @@ class QdrantHybridRetriever:
             }
             for future in as_completed(future_to_idx):
                 idx = future_to_idx[future]
-                ordered_results[idx] = future.result()
+                try:
+                    ordered_results[idx] = future.result()
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Embedding batch {idx + 1}/{total_batches} failed "
+                        f"({type(exc).__name__}): {repr(exc)}"
+                    ) from exc
                 completed += 1
                 if on_progress is not None:
                     on_progress(completed, total_batches)
@@ -377,10 +383,17 @@ class QdrantHybridRetriever:
 
         # Upsert to Qdrant in batches of 100 points for low latency and payload safety.
         for start in range(0, len(points), 100):
-            self.qdrant.upsert(
-                collection_name=self.collection_name,
-                points=points[start : start + 100],
-            )
+            end = min(start + 100, len(points))
+            try:
+                self.qdrant.upsert(
+                    collection_name=self.collection_name,
+                    points=points[start:end],
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Qdrant upsert failed for points {start}..{end} "
+                    f"({type(exc).__name__}): {repr(exc)}"
+                ) from exc
 
         # Refresh workspace-scoped BM25 index (including any prior non-expired docs in workspace)
         self.sync_workspace_bm25(workspace_id)

@@ -2,11 +2,15 @@ from dotenv import dotenv_values, load_dotenv
 from pathlib import Path
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env", override=True)
 
+import logging
 import os
 import secrets
 import time
+import traceback
 
 import streamlit as st
+
+logger = logging.getLogger(__name__)
 
 from ingestion import (
     MAX_FILES_PER_BATCH,
@@ -69,7 +73,7 @@ def get_shared_retriever(
     qdrant_url: str,
     qdrant_api_key: str,
     gemini_api_key: str,
-    _cache_version: str = "v3-parallel100",
+    _cache_version: str = "v4-timeout60",
 ) -> QdrantHybridRetriever:
     return QdrantHybridRetriever(
         qdrant_url=qdrant_url,
@@ -183,7 +187,7 @@ def _get_active_retriever() -> QdrantHybridRetriever | None:
     g_key = resolve_credential("GEMINI_API_KEY", "override_gemini_api_key")
     if not q_url or not g_key:
         return None
-    return get_shared_retriever(q_url, q_key, g_key, _cache_version="v3-parallel100")
+    return get_shared_retriever(q_url, q_key, g_key, _cache_version="v4-timeout60")
 
 
 def _render_credential_inputs() -> None:
@@ -329,7 +333,8 @@ def main() -> None:
                             f"Indexed {num_indexed} chunks from {len(file_items)} PDF(s) in {elapsed:.2f}s."
                         )
                 except Exception as exc:
-                    st.error(f"Ingestion error: {exc}")
+                    logger.error("Ingestion failed:\n%s", traceback.format_exc())
+                    st.error(f"Ingestion error ({type(exc).__name__}): {repr(exc)}")
 
         st.divider()
         st.markdown('<div class="delete-btn">', unsafe_allow_html=True)
@@ -351,7 +356,8 @@ def main() -> None:
                     st.session_state.chunk_count = 0
                     st.success(f"Workspace `{st.session_state.workspace_id}` cleared.")
                 except Exception as exc:
-                    st.error(f"Delete failed: {exc}")
+                    logger.error("Delete failed:\n%s", traceback.format_exc())
+                    st.error(f"Delete failed ({type(exc).__name__}): {repr(exc)}")
 
         if st.session_state.chunk_count > 0:
             st.caption(
@@ -468,7 +474,8 @@ def main() -> None:
                                 }
                             )
                     except Exception as exc:
-                        err_msg = f"Search failed: {exc}"
+                        logger.error("Search failed:\n%s", traceback.format_exc())
+                        err_msg = f"Search failed ({type(exc).__name__}): {repr(exc)}"
                         st.error(err_msg)
                         st.session_state.messages.append(
                             {

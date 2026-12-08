@@ -282,3 +282,47 @@ def test_embedding_429_exponential_backoff_retry(monkeypatch):
     assert sleep_calls == [10.0, 23.5, 40.0]
     assert len(status_messages) == 3
     assert all("Rate limited by Gemini Free Tier — retrying in" in m for m in status_messages)
+
+
+def test_qdrant_timeout_60_and_parallel_worker_error_context(monkeypatch):
+    captured = {}
+
+    class FakeQdrantRemote:
+        def __init__(self, url, api_key=None, timeout=None):
+            captured["url"] = url
+            captured["api_key"] = api_key
+            captured["timeout"] = timeout
+
+        def collection_exists(self, name):
+            return True
+
+        def create_payload_index(self, **kwargs):
+            pass
+
+    monkeypatch.setattr("retriever.QdrantClient", FakeQdrantRemote)
+
+    class EmptyTimeoutClient:
+        def __init__(self):
+            self.models = self
+
+        def embed_content(self, model, contents, config):
+            # Empty exception message simulates httpx/socket TimeoutError() where str(e) == ""
+            raise TimeoutError()
+
+    remote_retriever = QdrantHybridRetriever(
+        qdrant_url="https://example.cloud.qdrant.io",
+        qdrant_api_key="q-key",
+        gemini_api_key="g-key",
+        reranker=None,
+        genai_client=EmptyTimeoutClient(),
+    )
+    assert captured == {
+        "url": "https://example.cloud.qdrant.io",
+        "api_key": "q-key",
+        "timeout": 60,
+    }
+
+    # 150 texts -> 2 parallel batches -> worker TimeoutError() must surface with batch context & repr
+    texts = [f"chunk {i}" for i in range(150)]
+    with pytest.raises(RuntimeError, match=r"Embedding batch \d+/2 failed \(TimeoutError\): TimeoutError\(\)"):
+        remote_retriever._embed_documents_batched(texts)
