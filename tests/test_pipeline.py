@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from types import SimpleNamespace
 import pytest
@@ -108,6 +109,7 @@ def test_split_text_and_rrf():
 
 
 def test_qdrant_workspace_isolation_24h_ttl_and_delete(monkeypatch):
+    assert "on_embed_progress" in inspect.signature(QdrantHybridRetriever.index_chunks).parameters
     sleeps = []
     monkeypatch.setattr("retriever.time.sleep", lambda s: sleeps.append(s))
 

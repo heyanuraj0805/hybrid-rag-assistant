@@ -69,6 +69,7 @@ def get_shared_retriever(
     qdrant_url: str,
     qdrant_api_key: str,
     gemini_api_key: str,
+    _cache_version: str = "v2-batch100",
 ) -> QdrantHybridRetriever:
     return QdrantHybridRetriever(
         qdrant_url=qdrant_url,
@@ -182,7 +183,7 @@ def _get_active_retriever() -> QdrantHybridRetriever | None:
     g_key = resolve_credential("GEMINI_API_KEY", "override_gemini_api_key")
     if not q_url or not g_key:
         return None
-    return get_shared_retriever(q_url, q_key, g_key)
+    return get_shared_retriever(q_url, q_key, g_key, _cache_version="v2-batch100")
 
 
 def _render_credential_inputs() -> None:

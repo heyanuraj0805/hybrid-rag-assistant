@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Optional
 import uuid
 
 from dotenv import load_dotenv
@@ -262,7 +262,7 @@ class QdrantHybridRetriever:
     def _embed_documents_batched(
         self,
         texts: list[str],
-        on_progress: Callable[[int, int], None] | None = None,
+        on_progress: Optional[Callable[[int, int], None]] = None,
     ) -> list[list[float]]:
         """Embed chunks sequentially in batches of 100 with 0.7s pacing to stay under 100 RPM."""
         batches = [
@@ -304,8 +304,8 @@ class QdrantHybridRetriever:
         self,
         chunks: Iterable[DocumentChunk],
         workspace_id: str,
-        now_ts: int | None = None,
-        on_embed_progress: Callable[[int, int], None] | None = None,
+        now_ts: Optional[int] = None,
+        on_embed_progress: Optional[Callable[[int, int], None]] = None,
     ) -> int:
         """Embed chunks in batches of 100 and upsert into Qdrant Cloud with workspace isolation."""
         chunk_list = list(chunks)
