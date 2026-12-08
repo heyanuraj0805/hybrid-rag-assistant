@@ -24,9 +24,11 @@ from llm import (
     remaining_quota,
 )
 from retriever import (
+    EMBEDDING_MODEL_NAME,
     FLASHRANK_MODEL_NAME,
     QdrantHybridRetriever,
     RetrievedChunk,
+    load_embedding_model,
     load_reranker,
 )
 
@@ -60,6 +62,11 @@ div[data-testid="stSidebar"] div.delete-btn button:hover {
 """
 
 
+@st.cache_resource(show_spinner="Initializing local ONNX embedder...")
+def get_embedder():
+    return load_embedding_model(EMBEDDING_MODEL_NAME)
+
+
 @st.cache_resource(show_spinner="Initializing reranker...")
 def get_reranker():
     try:
@@ -72,13 +79,12 @@ def get_reranker():
 def get_shared_retriever(
     qdrant_url: str,
     qdrant_api_key: str,
-    gemini_api_key: str,
-    _cache_version: str = "v6-batch50-25s",
+    _cache_version: str = "v7-fastembed-384",
 ) -> QdrantHybridRetriever:
     return QdrantHybridRetriever(
         qdrant_url=qdrant_url,
         qdrant_api_key=qdrant_api_key,
-        gemini_api_key=gemini_api_key,
+        embedding_model=get_embedder(),
         reranker=get_reranker(),
     )
 
@@ -184,10 +190,9 @@ def render_sources(
 def _get_active_retriever() -> QdrantHybridRetriever | None:
     q_url = resolve_credential("QDRANT_URL", "override_qdrant_url")
     q_key = resolve_credential("QDRANT_API_KEY", "override_qdrant_api_key")
-    g_key = resolve_credential("GEMINI_API_KEY", "override_gemini_api_key")
-    if not q_url or not g_key:
+    if not q_url:
         return None
-    return get_shared_retriever(q_url, q_key, g_key, _cache_version="v6-batch50-25s")
+    return get_shared_retriever(q_url, q_key, _cache_version="v7-fastembed-384")
 
 
 def _render_credential_inputs() -> None:
@@ -224,6 +229,7 @@ def _render_credential_inputs() -> None:
 def main() -> None:
     load_dotenv(dotenv_path=_ENV_PATH, override=True)
     init_session_state()
+    get_embedder()
     get_reranker()
 
     st.markdown(_CUSTOM_CSS, unsafe_allow_html=True)
@@ -307,23 +313,15 @@ def main() -> None:
                         progress_bar.empty()
                         st.warning("No extractable text found in uploaded PDFs.")
                     else:
-                        progress_bar.progress(70, text="Embedding batches in parallel...")
+                        progress_bar.progress(75, text=f"Embedding {len(chunks)} chunks locally (ONNX)...")
 
                         def _update_embed_progress(batch_idx: int, total_batches: int) -> None:
-                            pct = 70 + int((batch_idx / total_batches) * 25)
-                            progress_bar.progress(
-                                min(pct, 95),
-                                text=f"Embedding batch {batch_idx}/{total_batches}...",
-                            )
-
-                        def _update_embed_status(msg: str) -> None:
-                            progress_bar.progress(75, text=msg)
+                            progress_bar.progress(90, text="Upserting vectors to Qdrant...")
 
                         num_indexed = retriever.index_chunks(
                             chunks=chunks,
                             workspace_id=st.session_state.workspace_id,
                             on_embed_progress=_update_embed_progress,
-                            on_embed_status=_update_embed_status,
                         )
                         progress_bar.progress(100, text="Done")
                         elapsed = time.perf_counter() - t0

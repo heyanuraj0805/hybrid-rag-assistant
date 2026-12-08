@@ -14,7 +14,7 @@ DocVault is a multi-tenant Retrieval-Augmented Generation (RAG) application for 
        │
        ├──────────────────────────────────────┐
        ▼                                      ▼
-  Gemini Embeddings (50/batch, 2x)      Workspace-Scoped BM25
+  FastEmbed ONNX (bge-small, 384-dim)   Workspace-Scoped BM25
        │                                      │
        ▼                                      │
   Qdrant Cloud (`rag_documents`)              │
@@ -35,7 +35,7 @@ DocVault is a multi-tenant Retrieval-Augmented Generation (RAG) application for 
 
 ## Key Engineering Decisions
 
-- **Hybrid Search + FlashRank over PyTorch Cross-Encoders:** Running `sentence-transformers` and `torch` locally adds ~20 seconds to cold starts and pushes memory over 1 GB on small containers. Offloading dense embeddings to Google's API and reranking the top 10 RRF candidates down to 4 with `FlashRank` (`ms-marco-MiniLM-L-12-v2` on `onnxruntime`) keeps RAM under 500 MB and reranking under ~100 ms on CPU. Combining Qdrant cosine similarity with `BM25Okapi` via Reciprocal Rank Fusion (`k=60`) preserves exact keyword matching for IDs, codes, and proper nouns that dense embeddings often miss.
+- **Hybrid Search + FastEmbed + FlashRank over PyTorch Cross-Encoders:** Running `sentence-transformers` and `torch` locally adds ~20 seconds to cold starts and pushes memory over 1 GB on small containers. Using `fastembed` (`BAAI/bge-small-en-v1.5`, 384-dim on `onnxruntime`) for embeddings and `FlashRank` (`ms-marco-MiniLM-L-12-v2` on `onnxruntime`) for reranking keeps RAM under 500 MB, embeds PDFs locally in under a second with zero API rate limits, and reserves Gemini API calls strictly for final answer generation. Combining Qdrant cosine similarity with `BM25Okapi` via Reciprocal Rank Fusion (`k=60`) preserves exact keyword matching for IDs, codes, and proper nouns that dense embeddings often miss.
 - **Qdrant Workspace Filtering + 24-Hour TTL:** Every point stores `workspace_id` (`KEYWORD` index) and `created_at` (`INTEGER` Unix timestamp index). Every search and BM25 sync filters strictly on `workspace_id`, preventing cross-session data leakage while allowing users who share a custom passcode to query the same workspace. A 24-hour TTL purge runs on startup and retrieval, supplemented by an immediate per-workspace delete action.
 - **In-Memory Ingestion & Credential Isolation:** PDFs are read from `BytesIO` buffers and never written to disk. Server credentials in `.env` or `st.secrets` are resolved strictly on the backend and never pre-filled into Streamlit input widgets.
 

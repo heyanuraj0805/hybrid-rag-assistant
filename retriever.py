@@ -1,8 +1,7 @@
-"""Qdrant Cloud + BM25 Hybrid Retriever with workspace isolation, 24h TTL purge, and FlashRank."""
+"""Qdrant Cloud + BM25 Hybrid Retriever using local ONNX FastEmbed (384-dim) and FlashRank."""
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -12,9 +11,8 @@ from typing import Callable, Iterable, Optional
 import uuid
 
 from dotenv import load_dotenv
+from fastembed import TextEmbedding
 from flashrank import Ranker, RerankRequest
-from google import genai
-from google.genai import types
 import numpy as np
 from qdrant_client import QdrantClient, models
 from rank_bm25 import BM25Okapi
@@ -25,18 +23,13 @@ from ingestion import DocumentChunk
 
 
 COLLECTION_NAME = "rag_documents"
-VECTOR_SIZE = 768
-PRIMARY_EMBEDDING_MODEL = "text-embedding-004"
-FALLBACK_EMBEDDING_MODEL = "gemini-embedding-001"
-EMBED_BATCH_SIZE = 50
-EMBED_MAX_WORKERS = 2
-MAX_RETRY_SLEEP = 15.0
-EMBED_BACKOFF_SCHEDULE = (10.0, 15.0)
+VECTOR_SIZE = 384
+EMBEDDING_MODEL_NAME = "BAAI/bge-small-en-v1.5"
+EMBED_BATCH_SIZE = 64
 FLASHRANK_MODEL_NAME = "ms-marco-MiniLM-L-12-v2"
 TTL_SECONDS = 24 * 60 * 60  # 24 hours
 
 _TOKEN_RE = re.compile(r"\w+")
-_RETRY_AFTER_RE = re.compile(r"retry(?:\s+in\s+|Delay['\":\s]+)(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
 
 
 @dataclass
@@ -76,6 +69,11 @@ def reciprocal_rank_fusion(
     return sorted_items[:top_n]
 
 
+def load_embedding_model(model_name: str = EMBEDDING_MODEL_NAME) -> TextEmbedding:
+    """Load the lightweight local ONNX FastEmbed model (no PyTorch required)."""
+    return TextEmbedding(model_name=model_name)
+
+
 def load_reranker(model_name: str = FLASHRANK_MODEL_NAME) -> Ranker:
     """Load the lightweight ONNX FlashRank reranker."""
     return Ranker(model_name=model_name)
@@ -86,27 +84,35 @@ def make_point_id(workspace_id: str, chunk_id: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{workspace_id}::{chunk_id}"))
 
 
+def _extract_vector_size(vectors_cfg: object) -> Optional[int]:
+    """Extract vector dimensionality from Qdrant's VectorParams or named-vector dict."""
+    if hasattr(vectors_cfg, "size"):
+        return int(vectors_cfg.size)
+    if isinstance(vectors_cfg, dict) and vectors_cfg:
+        first = next(iter(vectors_cfg.values()))
+        if hasattr(first, "size"):
+            return int(first.size)
+    return None
+
+
 class QdrantHybridRetriever:
-    """Multi-tenant hybrid retriever backed by Qdrant Cloud, Google embeddings, BM25, and FlashRank."""
+    """Multi-tenant hybrid retriever backed by Qdrant Cloud, FastEmbed ONNX, BM25, and FlashRank."""
 
     def __init__(
         self,
         qdrant_url: str,
-        qdrant_api_key: str | None,
-        gemini_api_key: str,
-        reranker: Ranker | None = None,
-        qdrant_client: QdrantClient | None = None,
-        genai_client: genai.Client | None = None,
+        qdrant_api_key: Optional[str] = None,
+        embedding_model: Optional[TextEmbedding] = None,
+        reranker: Optional[Ranker] = None,
+        qdrant_client: Optional[QdrantClient] = None,
         collection_name: str = COLLECTION_NAME,
     ) -> None:
         if not qdrant_url or not qdrant_url.strip():
             raise ValueError("QDRANT_URL is required.")
-        if not gemini_api_key or not gemini_api_key.strip():
-            raise ValueError("GEMINI_API_KEY is required for embeddings.")
 
         self.collection_name = collection_name
+        self.embedding_model = embedding_model or load_embedding_model()
         self.reranker = reranker
-        self.embedding_model = PRIMARY_EMBEDDING_MODEL
 
         if qdrant_client is not None:
             self.qdrant = qdrant_client
@@ -119,11 +125,6 @@ class QdrantHybridRetriever:
                 timeout=60,
             )
 
-        self.genai_client = genai_client or genai.Client(
-            api_key=gemini_api_key.strip(),
-            http_options=types.HttpOptions(timeout=25000),
-        )
-
         # Keep a per-workspace BM25 index synced from Qdrant so shared passcodes match across sessions.
         self._bm25_cache: dict[str, tuple[list[DocumentChunk], dict[str, DocumentChunk], BM25Okapi]] = {}
         self._query_cache: dict[str, list[float]] = {}
@@ -132,8 +133,18 @@ class QdrantHybridRetriever:
         self.ensure_collection()
 
     def ensure_collection(self) -> None:
-        """Create `rag_documents` (768-dim Cosine) and payload indexes if missing."""
-        if not self.qdrant.collection_exists(self.collection_name):
+        """Ensure `rag_documents` exists with size=384 (Cosine) and required payload indexes."""
+        needs_create = True
+        if self.qdrant.collection_exists(self.collection_name):
+            info = self.qdrant.get_collection(self.collection_name)
+            existing_size = _extract_vector_size(info.config.params.vectors)
+            if existing_size == VECTOR_SIZE:
+                needs_create = False
+            else:
+                # Migrate legacy collections (e.g., 768-dim) cleanly to 384-dim BGE vectors.
+                self.qdrant.delete_collection(self.collection_name)
+
+        if needs_create:
             self.qdrant.create_collection(
                 collection_name=self.collection_name,
                 vectors_config=models.VectorParams(
@@ -192,159 +203,29 @@ class QdrantHybridRetriever:
         )
         self._bm25_cache.pop(workspace_id, None)
 
-    @staticmethod
-    def _extract_retry_delay(exc: Exception, default_delay: float) -> float:
-        """Use API-suggested retry delay capped at 15s so the UI never stalls."""
-        match = _RETRY_AFTER_RE.search(str(exc))
-        if match:
-            try:
-                parsed = float(match.group(1))
-                return max(1.0, min(parsed + 1.0, MAX_RETRY_SLEEP))
-            except ValueError:
-                pass
-        return min(default_delay, MAX_RETRY_SLEEP)
-
-    def _embed_batch_with_notes(
-        self,
-        texts: list[str],
-        task_type: str,
-    ) -> tuple[list[list[float]], list[str]]:
-        """Pure Python/API batch embedder safe for worker threads (no UI or callback side-effects)."""
-        max_attempts = len(EMBED_BACKOFF_SCHEDULE) + 1
-        last_exc: Exception | None = None
-        notes: list[str] = []
-
-        for attempt in range(max_attempts):
-            model_name = self.embedding_model
-            try:
-                response = self.genai_client.models.embed_content(
-                    model=model_name,
-                    contents=texts,
-                    config=types.EmbedContentConfig(
-                        task_type=task_type,
-                        output_dimensionality=VECTOR_SIZE,
-                    ),
-                )
-                return [list(emb.values) for emb in response.embeddings], notes
-            except Exception as exc:
-                last_exc = exc
-                err_str = str(exc).lower()
-
-                if model_name != FALLBACK_EMBEDDING_MODEL and (
-                    "404" in err_str or "not found" in err_str or "deprecated" in err_str
-                ):
-                    self.embedding_model = FALLBACK_EMBEDDING_MODEL
-                    continue
-
-                is_rate_limit = (
-                    "429" in err_str
-                    or "resource_exhausted" in err_str
-                    or "rate limit" in err_str
-                    or "quota" in err_str
-                )
-                if is_rate_limit and attempt < len(EMBED_BACKOFF_SCHEDULE):
-                    delay = self._extract_retry_delay(exc, EMBED_BACKOFF_SCHEDULE[attempt])
-                    notes.append(
-                        f"Rate limited by Gemini Free Tier — retrying in {delay:.0f}s..."
-                    )
-                    time.sleep(delay)
-                    continue
-
-                raise
-
-        if last_exc is not None:
-            raise last_exc
-        return [], notes
-
-    def _embed_batch(
-        self,
-        texts: list[str],
-        task_type: str,
-        on_status: Optional[Callable[[str], None]] = None,
-    ) -> list[list[float]]:
-        """Single-batch embed wrapper that emits collected status notes after completion."""
-        vectors, notes = self._embed_batch_with_notes(texts, task_type=task_type)
-        if on_status is not None:
-            for note in notes:
-                on_status(note)
-        return vectors
-
-    def _embed_batch_worker(
-        self,
-        batch_index: int,
-        texts: list[str],
-    ) -> tuple[int, list[list[float]], list[str]]:
-        """Worker entrypoint: executes pure API calls only and returns (batch_index, vectors, notes)."""
-        vectors, notes = self._embed_batch_with_notes(texts, task_type="RETRIEVAL_DOCUMENT")
-        return batch_index, vectors, notes
-
-    def _embed_documents_batched(
-        self,
-        texts: list[str],
-        on_progress: Optional[Callable[[int, int], None]] = None,
-        on_status: Optional[Callable[[str], None]] = None,
-    ) -> list[list[float]]:
-        """Embed batches of 50 with max_workers=2; execute UI callbacks strictly on main thread."""
-        batches = [
-            texts[i : i + EMBED_BATCH_SIZE]
-            for i in range(0, len(texts), EMBED_BATCH_SIZE)
+    def _embed_documents(self, texts: list[str]) -> list[list[float]]:
+        """Embed all document chunks locally in one vectorized ONNX pass (no API calls)."""
+        raw_vectors = list(self.embedding_model.embed(texts, batch_size=EMBED_BATCH_SIZE))
+        return [
+            vec.tolist() if hasattr(vec, "tolist") else list(vec)
+            for vec in raw_vectors
         ]
-        total_batches = len(batches)
-        if total_batches == 0:
-            return []
-
-        if total_batches == 1:
-            vecs, notes = self._embed_batch_with_notes(batches[0], task_type="RETRIEVAL_DOCUMENT")
-            if on_status is not None:
-                for note in notes:
-                    on_status(note)
-            if on_progress is not None:
-                on_progress(1, 1)
-            return vecs
-
-        ordered_results: list[list[list[float]] | None] = [None] * total_batches
-        workers = min(EMBED_MAX_WORKERS, total_batches)
-        completed = 0
-
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = {
-                executor.submit(self._embed_batch_worker, idx, batch): idx
-                for idx, batch in enumerate(batches)
-            }
-            for future in as_completed(futures):
-                submitted_idx = futures[future]
-                try:
-                    batch_idx, batch_vecs, notes = future.result()
-                except Exception as exc:
-                    raise RuntimeError(
-                        f"Embedding batch {submitted_idx + 1}/{total_batches} failed "
-                        f"({type(exc).__name__}): {repr(exc)}"
-                    ) from exc
-
-                ordered_results[batch_idx] = batch_vecs
-                completed += 1
-                # Call UI callbacks strictly on the main thread, never inside worker threads.
-                if on_status is not None and notes:
-                    on_status(notes[-1])
-                if on_progress is not None:
-                    on_progress(completed, total_batches)
-
-        vectors: list[list[float]] = []
-        for batch_vecs in ordered_results:
-            if batch_vecs:
-                vectors.extend(batch_vecs)
-        return vectors
 
     def _embed_query(self, query: str) -> list[float]:
         cached = self._query_cache.get(query)
         if cached is not None:
             return cached
 
-        vec = self._embed_batch([query], task_type="RETRIEVAL_QUERY")[0]
+        if hasattr(self.embedding_model, "query_embed"):
+            vec = next(iter(self.embedding_model.query_embed(query)))
+        else:
+            vec = next(iter(self.embedding_model.embed([query], batch_size=1)))
+
+        vec_list = vec.tolist() if hasattr(vec, "tolist") else list(vec)
         if len(self._query_cache) > 256:
             self._query_cache.clear()
-        self._query_cache[query] = vec
-        return vec
+        self._query_cache[query] = vec_list
+        return vec_list
 
     @staticmethod
     def _build_bm25(chunks: list[DocumentChunk]) -> tuple[list[DocumentChunk], dict[str, DocumentChunk], BM25Okapi]:
@@ -362,18 +243,16 @@ class QdrantHybridRetriever:
         on_embed_progress: Optional[Callable[[int, int], None]] = None,
         on_embed_status: Optional[Callable[[str], None]] = None,
     ) -> int:
-        """Embed chunks in batches of 100 and upsert into Qdrant Cloud with workspace isolation."""
+        """Embed chunks locally with FastEmbed and upsert into Qdrant Cloud with workspace isolation."""
         chunk_list = list(chunks)
         if not chunk_list:
             raise ValueError("Cannot index an empty list of chunks.")
 
         timestamp = now_ts if now_ts is not None else int(time.time())
         texts = [c.text for c in chunk_list]
-        vectors = self._embed_documents_batched(
-            texts,
-            on_progress=on_embed_progress,
-            on_status=on_embed_status,
-        )
+        vectors = self._embed_documents(texts)
+        if on_embed_progress is not None:
+            on_embed_progress(1, 1)
 
         points = [
             models.PointStruct(
@@ -412,7 +291,6 @@ class QdrantHybridRetriever:
 
     def sync_workspace_bm25(self, workspace_id: str, now_ts: int | None = None) -> int:
         """Load non-expired chunks strictly for `workspace_id` from Qdrant to build BM25."""
-        # Enforce workspace isolation and 24h TTL on query in case background purge has not run.
         cutoff = (now_ts if now_ts is not None else int(time.time())) - TTL_SECONDS
         workspace_filter = models.Filter(
             must=[

@@ -2,6 +2,7 @@ streamlit>=1.38.0
 pymupdf>=1.24.0
 qdrant-client>=1.12.0
 rank-bm25>=0.2.2
+fastembed>=0.3.6
 flashrank>=0.2.10
 google-genai>=1.0.0
 openai>=1.40.0
