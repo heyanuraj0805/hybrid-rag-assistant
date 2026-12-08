@@ -130,10 +130,10 @@ def test_qdrant_workspace_isolation_24h_ttl_and_delete(monkeypatch):
     assert qdrant.collection_exists(COLLECTION_NAME)
 
     now = int(time.time())
-    # Index 205 chunks into ws-a to verify parallel batching (100 + 100 + 5) with zero artificial sleep
+    # Index 105 chunks into ws-a to verify parallel batching (50 + 50 + 5) with zero artificial sleep
     ws_a_chunks = [
         DocumentChunk(f"a.pdf::p1::c{i}", f"Alpha project detail {i}.", "a.pdf", 1, i)
-        for i in range(205)
+        for i in range(105)
     ]
     embed_progress = []
     retriever.index_chunks(
@@ -142,7 +142,7 @@ def test_qdrant_workspace_isolation_24h_ttl_and_delete(monkeypatch):
         now_ts=now,
         on_embed_progress=lambda b, tot: embed_progress.append((b, tot)),
     )
-    assert any(batch_len == 100 for _, batch_len in fake_genai.calls)
+    assert any(batch_len == 50 for _, batch_len in fake_genai.calls)
     assert embed_progress == [(1, 3), (2, 3), (3, 3)]
     assert sleeps == []
 
@@ -255,8 +255,6 @@ def test_embedding_429_exponential_backoff_retry(monkeypatch):
                 raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
             if self.attempts == 2:
                 raise RuntimeError("429 RESOURCE_EXHAUSTED: Please retry in 22.5s")
-            if self.attempts == 3:
-                raise RuntimeError("429 RESOURCE_EXHAUSTED: limit 100 RPM")
             return SimpleNamespace(
                 embeddings=[SimpleNamespace(values=_keyword_vector(t)) for t in contents]
             )
@@ -279,10 +277,10 @@ def test_embedding_429_exponential_backoff_retry(monkeypatch):
         on_status=lambda msg: status_messages.append(msg),
     )
     assert len(vecs) == 1
-    assert flaky.attempts == 4
-    # Attempt 1 -> default 10s; attempt 2 -> parsed 22.5s+1s=23.5s; attempt 3 -> default 40s
-    assert sleep_calls == [10.0, 23.5, 40.0]
-    assert len(status_messages) == 3
+    assert flaky.attempts == 3
+    # Attempt 1 -> default 10s; attempt 2 -> 22.5s capped at MAX_RETRY_SLEEP=15.0s
+    assert sleep_calls == [10.0, 15.0]
+    assert len(status_messages) == 2
     assert all("Rate limited by Gemini Free Tier — retrying in" in m for m in status_messages)
 
 
@@ -324,10 +322,20 @@ def test_qdrant_timeout_60_and_parallel_worker_error_context(monkeypatch):
         "timeout": 60,
     }
 
-    # 150 texts -> 2 parallel batches -> worker TimeoutError() must surface with batch context & repr
-    texts = [f"chunk {i}" for i in range(150)]
+    # 100 texts -> 2 parallel batches (50 + 50) -> worker TimeoutError() must surface with context
+    texts = [f"chunk {i}" for i in range(100)]
     with pytest.raises(RuntimeError, match=r"Embedding batch \d+/2 failed \(TimeoutError\): TimeoutError\(\)"):
         remote_retriever._embed_documents_batched(texts)
+
+    # Also verify default genai.Client configures 25s HTTP timeout (25000 ms)
+    default_client_retriever = QdrantHybridRetriever(
+        qdrant_url=":memory:",
+        qdrant_api_key="",
+        gemini_api_key="test-key",
+        reranker=None,
+        qdrant_client=QdrantClient(":memory:"),
+    )
+    assert default_client_retriever.genai_client._api_client._http_options.timeout == 25000
 
 
 def test_callbacks_run_strictly_on_main_thread_and_no_streamlit_in_backend(monkeypatch):
@@ -376,7 +384,7 @@ def test_callbacks_run_strictly_on_main_thread_and_no_streamlit_in_backend(monke
 
     chunks = [
         DocumentChunk(f"doc.pdf::p1::c{i}", f"Alpha item {i}", "doc.pdf", 1, i)
-        for i in range(250)
+        for i in range(120)
     ]
     retriever.index_chunks(
         chunks,

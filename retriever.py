@@ -28,9 +28,10 @@ COLLECTION_NAME = "rag_documents"
 VECTOR_SIZE = 768
 PRIMARY_EMBEDDING_MODEL = "text-embedding-004"
 FALLBACK_EMBEDDING_MODEL = "gemini-embedding-001"
-EMBED_BATCH_SIZE = 100
-EMBED_MAX_WORKERS = 3
-EMBED_BACKOFF_SCHEDULE = (10.0, 20.0, 40.0, 60.0)
+EMBED_BATCH_SIZE = 50
+EMBED_MAX_WORKERS = 2
+MAX_RETRY_SLEEP = 15.0
+EMBED_BACKOFF_SCHEDULE = (10.0, 15.0)
 FLASHRANK_MODEL_NAME = "ms-marco-MiniLM-L-12-v2"
 TTL_SECONDS = 24 * 60 * 60  # 24 hours
 
@@ -118,7 +119,10 @@ class QdrantHybridRetriever:
                 timeout=60,
             )
 
-        self.genai_client = genai_client or genai.Client(api_key=gemini_api_key.strip())
+        self.genai_client = genai_client or genai.Client(
+            api_key=gemini_api_key.strip(),
+            http_options=types.HttpOptions(timeout=25000),
+        )
 
         # Keep a per-workspace BM25 index synced from Qdrant so shared passcodes match across sessions.
         self._bm25_cache: dict[str, tuple[list[DocumentChunk], dict[str, DocumentChunk], BM25Okapi]] = {}
@@ -190,15 +194,15 @@ class QdrantHybridRetriever:
 
     @staticmethod
     def _extract_retry_delay(exc: Exception, default_delay: float) -> float:
-        """Use API-suggested retry delay when present, otherwise fall back to backoff schedule."""
+        """Use API-suggested retry delay capped at 15s so the UI never stalls."""
         match = _RETRY_AFTER_RE.search(str(exc))
         if match:
             try:
                 parsed = float(match.group(1))
-                return max(1.0, min(parsed + 1.0, 120.0))
+                return max(1.0, min(parsed + 1.0, MAX_RETRY_SLEEP))
             except ValueError:
                 pass
-        return default_delay
+        return min(default_delay, MAX_RETRY_SLEEP)
 
     def _embed_batch_with_notes(
         self,
@@ -280,7 +284,7 @@ class QdrantHybridRetriever:
         on_progress: Optional[Callable[[int, int], None]] = None,
         on_status: Optional[Callable[[str], None]] = None,
     ) -> list[list[float]]:
-        """Embed batches of 100 in parallel; execute UI callbacks strictly on the main thread."""
+        """Embed batches of 50 with max_workers=2; execute UI callbacks strictly on main thread."""
         batches = [
             texts[i : i + EMBED_BATCH_SIZE]
             for i in range(0, len(texts), EMBED_BATCH_SIZE)

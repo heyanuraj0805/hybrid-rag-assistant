@@ -14,7 +14,7 @@ DocVault is a multi-tenant Retrieval-Augmented Generation (RAG) application for 
        │
        ├──────────────────────────────────────┐
        ▼                                      ▼
-  Gemini Embeddings (100/batch, 3x)     Workspace-Scoped BM25
+  Gemini Embeddings (50/batch, 2x)      Workspace-Scoped BM25
        │                                      │
        ▼                                      │
   Qdrant Cloud (`rag_documents`)              │
