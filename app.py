@@ -302,10 +302,17 @@ def main() -> None:
                         progress_bar.empty()
                         st.warning("No extractable text found in uploaded PDFs.")
                     else:
-                        progress_bar.progress(80, text=f"Indexing {len(chunks)} chunks...")
+                        def _update_embed_progress(batch_idx: int, total_batches: int) -> None:
+                            pct = 70 + int(((batch_idx - 1) / total_batches) * 25)
+                            progress_bar.progress(
+                                min(pct, 95),
+                                text=f"Embedding batch {batch_idx}/{total_batches}...",
+                            )
+
                         num_indexed = retriever.index_chunks(
                             chunks=chunks,
                             workspace_id=st.session_state.workspace_id,
+                            on_embed_progress=_update_embed_progress,
                         )
                         progress_bar.progress(100, text="Done")
                         elapsed = time.perf_counter() - t0

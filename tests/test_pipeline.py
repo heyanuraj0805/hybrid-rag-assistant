@@ -97,17 +97,20 @@ def test_parallel_in_memory_pdf_processing_with_progress():
 
 
 def test_split_text_and_rrf():
-    text = " ".join(f"tok{i}" for i in range(300))
-    chunks = split_text_with_overlap(text, chunk_size=600, chunk_overlap=100)
+    text = " ".join(f"tok{i}" for i in range(450))
+    chunks = split_text_with_overlap(text)
     assert len(chunks) >= 3
-    assert all(len(c) <= 600 for c in chunks)
+    assert all(len(c) <= 1000 for c in chunks)
 
     fused = reciprocal_rank_fusion([["a", "b"], ["b", "c"]], top_n=10)
     assert fused[0][0] == "b"
     assert len(fused) == 3
 
 
-def test_qdrant_workspace_isolation_24h_ttl_and_delete():
+def test_qdrant_workspace_isolation_24h_ttl_and_delete(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("retriever.time.sleep", lambda s: sleeps.append(s))
+
     qdrant = QdrantClient(":memory:")
     fake_genai = FakeGenAIEmbeddingsClient(fail_primary_404=True)
 
@@ -122,14 +125,21 @@ def test_qdrant_workspace_isolation_24h_ttl_and_delete():
     assert qdrant.collection_exists(COLLECTION_NAME)
 
     now = int(time.time())
-    # Index 55 chunks into ws-a to verify batching of 50 chunks per API call
+    # Index 105 chunks into ws-a to verify batching of 100 + 5 with 0.7s throttling
     ws_a_chunks = [
         DocumentChunk(f"a.pdf::p1::c{i}", f"Alpha project detail {i}.", "a.pdf", 1, i)
-        for i in range(55)
+        for i in range(105)
     ]
-    retriever.index_chunks(ws_a_chunks, workspace_id="ws-a", now_ts=now)
-    # First call failed 404 on text-embedding-004 and switched to gemini-embedding-001; batches of 50 + 5
-    assert any(batch_len == 50 for _, batch_len in fake_genai.calls)
+    embed_progress = []
+    retriever.index_chunks(
+        ws_a_chunks,
+        workspace_id="ws-a",
+        now_ts=now,
+        on_embed_progress=lambda b, tot: embed_progress.append((b, tot)),
+    )
+    assert any(batch_len == 100 for _, batch_len in fake_genai.calls)
+    assert embed_progress == [(1, 2), (2, 2)]
+    assert 0.7 in sleeps
 
     # Index confidential doc into ws-b
     ws_b_chunks = [
@@ -223,3 +233,42 @@ def test_session_rate_limiter_enforces_20_per_hour():
     # After 3601 seconds, quota resets
     allowed_after, _, _, _ = check_and_record_rate_limit(timestamps, now_ts=base_time + 3601)
     assert allowed_after is True
+
+
+def test_embedding_429_exponential_backoff_retry(monkeypatch):
+    sleep_calls = []
+    monkeypatch.setattr("retriever.time.sleep", lambda secs: sleep_calls.append(secs))
+
+    class Flaky429Client:
+        def __init__(self):
+            self.attempts = 0
+            self.models = self
+
+        def embed_content(self, model, contents, config):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+            if self.attempts == 2:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED: Please retry in 22.5s")
+            if self.attempts == 3:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED: limit 100 RPM")
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=_keyword_vector(t)) for t in contents]
+            )
+
+    qdrant = QdrantClient(":memory:")
+    flaky = Flaky429Client()
+    retriever = QdrantHybridRetriever(
+        qdrant_url=":memory:",
+        qdrant_api_key="",
+        gemini_api_key="test-key",
+        reranker=None,
+        qdrant_client=qdrant,
+        genai_client=flaky,
+    )
+
+    vecs = retriever._embed_batch(["Alpha chunk"], task_type="RETRIEVAL_DOCUMENT")
+    assert len(vecs) == 1
+    assert flaky.attempts == 4
+    # Attempt 1 -> default 15s; attempt 2 -> parsed 22.5s+1s=23.5s; attempt 3 -> default 60s
+    assert sleep_calls == [15.0, 23.5, 60.0]

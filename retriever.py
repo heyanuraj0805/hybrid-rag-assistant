@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
 import time
-from typing import Iterable
+from typing import Callable, Iterable
 import uuid
 
 from dotenv import load_dotenv
@@ -28,11 +27,14 @@ COLLECTION_NAME = "rag_documents"
 VECTOR_SIZE = 768
 PRIMARY_EMBEDDING_MODEL = "text-embedding-004"
 FALLBACK_EMBEDDING_MODEL = "gemini-embedding-001"
-EMBED_BATCH_SIZE = 50
+EMBED_BATCH_SIZE = 100
+EMBED_BATCH_DELAY = 0.7
+EMBED_BACKOFF_SCHEDULE = (15.0, 30.0, 60.0, 60.0)
 FLASHRANK_MODEL_NAME = "ms-marco-MiniLM-L-12-v2"
 TTL_SECONDS = 24 * 60 * 60  # 24 hours
 
 _TOKEN_RE = re.compile(r"\w+")
+_RETRY_AFTER_RE = re.compile(r"retry(?:\s+in\s+|Delay['\":\s]+)(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
 
 
 @dataclass
@@ -202,56 +204,81 @@ class QdrantHybridRetriever:
         )
         self._bm25_cache.pop(workspace_id, None)
 
-    def _embed_batch(self, texts: list[str], task_type: str) -> list[list[float]]:
-        """Embed up to 50 texts using text-embedding-004, falling back to gemini-embedding-001 if 404."""
-        models_to_try = [self.embedding_model]
-        if self.embedding_model != FALLBACK_EMBEDDING_MODEL:
-            models_to_try.append(FALLBACK_EMBEDDING_MODEL)
+    @staticmethod
+    def _extract_retry_delay(exc: Exception, default_delay: float) -> float:
+        """Use API-suggested retry delay when present, otherwise fall back to backoff schedule."""
+        match = _RETRY_AFTER_RE.search(str(exc))
+        if match:
+            try:
+                parsed = float(match.group(1))
+                return max(1.0, min(parsed + 1.0, 120.0))
+            except ValueError:
+                pass
+        return default_delay
 
+    def _embed_batch(self, texts: list[str], task_type: str) -> list[list[float]]:
+        """Embed up to 100 chunks in a single request with 429 exponential backoff and 404 fallback."""
+        max_attempts = len(EMBED_BACKOFF_SCHEDULE) + 1
         last_exc: Exception | None = None
-        for model_name in models_to_try:
+
+        for attempt in range(max_attempts):
             try:
                 response = self.genai_client.models.embed_content(
-                    model=model_name,
+                    model=self.embedding_model,
                     contents=texts,
                     config=types.EmbedContentConfig(
                         task_type=task_type,
                         output_dimensionality=VECTOR_SIZE,
                     ),
                 )
-                self.embedding_model = model_name
                 return [list(emb.values) for emb in response.embeddings]
             except Exception as exc:
                 last_exc = exc
                 err_str = str(exc).lower()
-                if model_name != FALLBACK_EMBEDDING_MODEL and (
+
+                if self.embedding_model != FALLBACK_EMBEDDING_MODEL and (
                     "404" in err_str or "not found" in err_str or "deprecated" in err_str
                 ):
-                    # Cache fallback model name on self once 404 is detected so later calls skip retry.
+                    self.embedding_model = FALLBACK_EMBEDDING_MODEL
                     continue
+
+                is_rate_limit = (
+                    "429" in err_str
+                    or "resource_exhausted" in err_str
+                    or "rate limit" in err_str
+                    or "quota" in err_str
+                )
+                if is_rate_limit and attempt < len(EMBED_BACKOFF_SCHEDULE):
+                    delay = self._extract_retry_delay(exc, EMBED_BACKOFF_SCHEDULE[attempt])
+                    time.sleep(delay)
+                    continue
+
                 raise
 
         if last_exc is not None:
             raise last_exc
         return []
 
-    def _embed_documents_batched(self, texts: list[str], max_workers: int = 4) -> list[list[float]]:
-        """Embed chunks concurrently in batches of 50."""
+    def _embed_documents_batched(
+        self,
+        texts: list[str],
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> list[list[float]]:
+        """Embed chunks sequentially in batches of 100 with 0.7s pacing to stay under 100 RPM."""
         batches = [
             texts[i : i + EMBED_BATCH_SIZE]
             for i in range(0, len(texts), EMBED_BATCH_SIZE)
         ]
-        if len(batches) == 1:
-            return self._embed_batch(batches[0], task_type="RETRIEVAL_DOCUMENT")
-
+        total_batches = len(batches)
         vectors: list[list[float]] = []
-        workers = min(max_workers, len(batches))
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            for batch_vecs in executor.map(
-                lambda b: self._embed_batch(b, task_type="RETRIEVAL_DOCUMENT"),
-                batches,
-            ):
-                vectors.extend(batch_vecs)
+
+        for batch_idx, batch in enumerate(batches, start=1):
+            if on_progress is not None:
+                on_progress(batch_idx, total_batches)
+            vectors.extend(self._embed_batch(batch, task_type="RETRIEVAL_DOCUMENT"))
+            if batch_idx < total_batches:
+                time.sleep(EMBED_BATCH_DELAY)
+
         return vectors
 
     def _embed_query(self, query: str) -> list[float]:
@@ -278,15 +305,16 @@ class QdrantHybridRetriever:
         chunks: Iterable[DocumentChunk],
         workspace_id: str,
         now_ts: int | None = None,
+        on_embed_progress: Callable[[int, int], None] | None = None,
     ) -> int:
-        """Embed chunks in batches of 50 and upsert into Qdrant Cloud with workspace isolation."""
+        """Embed chunks in batches of 100 and upsert into Qdrant Cloud with workspace isolation."""
         chunk_list = list(chunks)
         if not chunk_list:
             raise ValueError("Cannot index an empty list of chunks.")
 
         timestamp = now_ts if now_ts is not None else int(time.time())
         texts = [c.text for c in chunk_list]
-        vectors = self._embed_documents_batched(texts)
+        vectors = self._embed_documents_batched(texts, on_progress=on_embed_progress)
 
         points = [
             models.PointStruct(
