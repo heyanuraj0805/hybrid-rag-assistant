@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -28,8 +29,8 @@ VECTOR_SIZE = 768
 PRIMARY_EMBEDDING_MODEL = "text-embedding-004"
 FALLBACK_EMBEDDING_MODEL = "gemini-embedding-001"
 EMBED_BATCH_SIZE = 100
-EMBED_BATCH_DELAY = 0.7
-EMBED_BACKOFF_SCHEDULE = (15.0, 30.0, 60.0, 60.0)
+EMBED_MAX_WORKERS = 3
+EMBED_BACKOFF_SCHEDULE = (10.0, 20.0, 40.0, 60.0)
 FLASHRANK_MODEL_NAME = "ms-marco-MiniLM-L-12-v2"
 TTL_SECONDS = 24 * 60 * 60  # 24 hours
 
@@ -216,15 +217,21 @@ class QdrantHybridRetriever:
                 pass
         return default_delay
 
-    def _embed_batch(self, texts: list[str], task_type: str) -> list[list[float]]:
-        """Embed up to 100 chunks in a single request with 429 exponential backoff and 404 fallback."""
+    def _embed_batch(
+        self,
+        texts: list[str],
+        task_type: str,
+        on_status: Optional[Callable[[str], None]] = None,
+    ) -> list[list[float]]:
+        """Embed up to 100 chunks in one request; retry only on actual 429 errors starting at 10s."""
         max_attempts = len(EMBED_BACKOFF_SCHEDULE) + 1
         last_exc: Exception | None = None
 
         for attempt in range(max_attempts):
+            model_name = self.embedding_model
             try:
                 response = self.genai_client.models.embed_content(
-                    model=self.embedding_model,
+                    model=model_name,
                     contents=texts,
                     config=types.EmbedContentConfig(
                         task_type=task_type,
@@ -236,7 +243,7 @@ class QdrantHybridRetriever:
                 last_exc = exc
                 err_str = str(exc).lower()
 
-                if self.embedding_model != FALLBACK_EMBEDDING_MODEL and (
+                if model_name != FALLBACK_EMBEDDING_MODEL and (
                     "404" in err_str or "not found" in err_str or "deprecated" in err_str
                 ):
                     self.embedding_model = FALLBACK_EMBEDDING_MODEL
@@ -250,6 +257,10 @@ class QdrantHybridRetriever:
                 )
                 if is_rate_limit and attempt < len(EMBED_BACKOFF_SCHEDULE):
                     delay = self._extract_retry_delay(exc, EMBED_BACKOFF_SCHEDULE[attempt])
+                    if on_status is not None:
+                        on_status(
+                            f"Rate limited by Gemini Free Tier — retrying in {delay:.0f}s..."
+                        )
                     time.sleep(delay)
                     continue
 
@@ -263,22 +274,48 @@ class QdrantHybridRetriever:
         self,
         texts: list[str],
         on_progress: Optional[Callable[[int, int], None]] = None,
+        on_status: Optional[Callable[[str], None]] = None,
     ) -> list[list[float]]:
-        """Embed chunks sequentially in batches of 100 with 0.7s pacing to stay under 100 RPM."""
+        """Embed batches of 100 chunks in parallel (up to 3 workers) with zero artificial delay."""
         batches = [
             texts[i : i + EMBED_BATCH_SIZE]
             for i in range(0, len(texts), EMBED_BATCH_SIZE)
         ]
         total_batches = len(batches)
-        vectors: list[list[float]] = []
+        if total_batches == 0:
+            return []
 
-        for batch_idx, batch in enumerate(batches, start=1):
+        if total_batches == 1:
+            vecs = self._embed_batch(batches[0], task_type="RETRIEVAL_DOCUMENT", on_status=on_status)
             if on_progress is not None:
-                on_progress(batch_idx, total_batches)
-            vectors.extend(self._embed_batch(batch, task_type="RETRIEVAL_DOCUMENT"))
-            if batch_idx < total_batches:
-                time.sleep(EMBED_BATCH_DELAY)
+                on_progress(1, 1)
+            return vecs
 
+        ordered_results: list[list[list[float]] | None] = [None] * total_batches
+        workers = min(EMBED_MAX_WORKERS, total_batches)
+        completed = 0
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_idx = {
+                executor.submit(
+                    self._embed_batch,
+                    batch,
+                    "RETRIEVAL_DOCUMENT",
+                    on_status,
+                ): idx
+                for idx, batch in enumerate(batches)
+            }
+            for future in as_completed(future_to_idx):
+                idx = future_to_idx[future]
+                ordered_results[idx] = future.result()
+                completed += 1
+                if on_progress is not None:
+                    on_progress(completed, total_batches)
+
+        vectors: list[list[float]] = []
+        for batch_vecs in ordered_results:
+            if batch_vecs:
+                vectors.extend(batch_vecs)
         return vectors
 
     def _embed_query(self, query: str) -> list[float]:
@@ -306,6 +343,7 @@ class QdrantHybridRetriever:
         workspace_id: str,
         now_ts: Optional[int] = None,
         on_embed_progress: Optional[Callable[[int, int], None]] = None,
+        on_embed_status: Optional[Callable[[str], None]] = None,
     ) -> int:
         """Embed chunks in batches of 100 and upsert into Qdrant Cloud with workspace isolation."""
         chunk_list = list(chunks)
@@ -314,7 +352,11 @@ class QdrantHybridRetriever:
 
         timestamp = now_ts if now_ts is not None else int(time.time())
         texts = [c.text for c in chunk_list]
-        vectors = self._embed_documents_batched(texts, on_progress=on_embed_progress)
+        vectors = self._embed_documents_batched(
+            texts,
+            on_progress=on_embed_progress,
+            on_status=on_embed_status,
+        )
 
         points = [
             models.PointStruct(

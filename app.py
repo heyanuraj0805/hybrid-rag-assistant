@@ -69,7 +69,7 @@ def get_shared_retriever(
     qdrant_url: str,
     qdrant_api_key: str,
     gemini_api_key: str,
-    _cache_version: str = "v2-batch100",
+    _cache_version: str = "v3-parallel100",
 ) -> QdrantHybridRetriever:
     return QdrantHybridRetriever(
         qdrant_url=qdrant_url,
@@ -183,7 +183,7 @@ def _get_active_retriever() -> QdrantHybridRetriever | None:
     g_key = resolve_credential("GEMINI_API_KEY", "override_gemini_api_key")
     if not q_url or not g_key:
         return None
-    return get_shared_retriever(q_url, q_key, g_key, _cache_version="v2-batch100")
+    return get_shared_retriever(q_url, q_key, g_key, _cache_version="v3-parallel100")
 
 
 def _render_credential_inputs() -> None:
@@ -303,17 +303,23 @@ def main() -> None:
                         progress_bar.empty()
                         st.warning("No extractable text found in uploaded PDFs.")
                     else:
+                        progress_bar.progress(70, text="Embedding batches in parallel...")
+
                         def _update_embed_progress(batch_idx: int, total_batches: int) -> None:
-                            pct = 70 + int(((batch_idx - 1) / total_batches) * 25)
+                            pct = 70 + int((batch_idx / total_batches) * 25)
                             progress_bar.progress(
                                 min(pct, 95),
                                 text=f"Embedding batch {batch_idx}/{total_batches}...",
                             )
 
+                        def _update_embed_status(msg: str) -> None:
+                            progress_bar.progress(75, text=msg)
+
                         num_indexed = retriever.index_chunks(
                             chunks=chunks,
                             workspace_id=st.session_state.workspace_id,
                             on_embed_progress=_update_embed_progress,
+                            on_embed_status=_update_embed_status,
                         )
                         progress_bar.progress(100, text="Done")
                         elapsed = time.perf_counter() - t0

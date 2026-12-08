@@ -10,11 +10,11 @@ DocVault is a multi-tenant Retrieval-Augmented Generation (RAG) application for 
   PDF Upload (<= 25 files, in-memory BytesIO)
        │
        ▼
-  ThreadPoolExecutor + PyMuPDF ──► 1000-char chunks (150-char overlap)
+  ThreadPoolExecutor + PyMuPDF ──► 1500-char chunks (200-char overlap)
        │
        ├──────────────────────────────────────┐
        ▼                                      ▼
-  Gemini Embeddings (batches of 100)    Workspace-Scoped BM25
+  Gemini Embeddings (100/batch, 3x)     Workspace-Scoped BM25
        │                                      │
        ▼                                      │
   Qdrant Cloud (`rag_documents`)              │

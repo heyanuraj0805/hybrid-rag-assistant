@@ -11,8 +11,8 @@ from typing import BinaryIO, Callable
 import pymupdf as fitz
 
 
-CHUNK_SIZE = 1000
-CHUNK_OVERLAP = 150
+CHUNK_SIZE = 1500
+CHUNK_OVERLAP = 200
 MAX_FILES_PER_BATCH = 25
 
 _WHITESPACE_RE = re.compile(r"\s+")

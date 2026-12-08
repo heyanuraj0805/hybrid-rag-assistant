@@ -98,10 +98,10 @@ def test_parallel_in_memory_pdf_processing_with_progress():
 
 
 def test_split_text_and_rrf():
-    text = " ".join(f"tok{i}" for i in range(450))
+    text = " ".join(f"tok{i}" for i in range(600))
     chunks = split_text_with_overlap(text)
     assert len(chunks) >= 3
-    assert all(len(c) <= 1000 for c in chunks)
+    assert all(len(c) <= 1500 for c in chunks)
 
     fused = reciprocal_rank_fusion([["a", "b"], ["b", "c"]], top_n=10)
     assert fused[0][0] == "b"
@@ -110,6 +110,7 @@ def test_split_text_and_rrf():
 
 def test_qdrant_workspace_isolation_24h_ttl_and_delete(monkeypatch):
     assert "on_embed_progress" in inspect.signature(QdrantHybridRetriever.index_chunks).parameters
+    assert "on_embed_status" in inspect.signature(QdrantHybridRetriever.index_chunks).parameters
     sleeps = []
     monkeypatch.setattr("retriever.time.sleep", lambda s: sleeps.append(s))
 
@@ -127,10 +128,10 @@ def test_qdrant_workspace_isolation_24h_ttl_and_delete(monkeypatch):
     assert qdrant.collection_exists(COLLECTION_NAME)
 
     now = int(time.time())
-    # Index 105 chunks into ws-a to verify batching of 100 + 5 with 0.7s throttling
+    # Index 205 chunks into ws-a to verify parallel batching (100 + 100 + 5) with zero artificial sleep
     ws_a_chunks = [
         DocumentChunk(f"a.pdf::p1::c{i}", f"Alpha project detail {i}.", "a.pdf", 1, i)
-        for i in range(105)
+        for i in range(205)
     ]
     embed_progress = []
     retriever.index_chunks(
@@ -140,8 +141,8 @@ def test_qdrant_workspace_isolation_24h_ttl_and_delete(monkeypatch):
         on_embed_progress=lambda b, tot: embed_progress.append((b, tot)),
     )
     assert any(batch_len == 100 for _, batch_len in fake_genai.calls)
-    assert embed_progress == [(1, 2), (2, 2)]
-    assert 0.7 in sleeps
+    assert embed_progress == [(1, 3), (2, 3), (3, 3)]
+    assert sleeps == []
 
     # Index confidential doc into ws-b
     ws_b_chunks = [
@@ -269,8 +270,15 @@ def test_embedding_429_exponential_backoff_retry(monkeypatch):
         genai_client=flaky,
     )
 
-    vecs = retriever._embed_batch(["Alpha chunk"], task_type="RETRIEVAL_DOCUMENT")
+    status_messages = []
+    vecs = retriever._embed_batch(
+        ["Alpha chunk"],
+        task_type="RETRIEVAL_DOCUMENT",
+        on_status=lambda msg: status_messages.append(msg),
+    )
     assert len(vecs) == 1
     assert flaky.attempts == 4
-    # Attempt 1 -> default 15s; attempt 2 -> parsed 22.5s+1s=23.5s; attempt 3 -> default 60s
-    assert sleep_calls == [15.0, 23.5, 60.0]
+    # Attempt 1 -> default 10s; attempt 2 -> parsed 22.5s+1s=23.5s; attempt 3 -> default 40s
+    assert sleep_calls == [10.0, 23.5, 40.0]
+    assert len(status_messages) == 3
+    assert all("Rate limited by Gemini Free Tier — retrying in" in m for m in status_messages)
